@@ -14,11 +14,34 @@ def get_week_label():
     thursday = mdt - timedelta(days=days_back)
     wednesday = thursday + timedelta(days=6)
     fmt = lambda d: d.strftime("%b %-d")
-    return f"{fmt(thursday)} \u2013 {fmt(wednesday)}"
+    return f"{fmt(thursday)} – {fmt(wednesday)}"
+
+
+def salvage_json(text):
+    """JSON이 깨졌을 때(문장 속 따옴표 등) 별자리별로 문장을 직접 뽑아낸다."""
+    positions = []
+    for s in SIGNS:
+        m = re.search(rf'"{s}"\s*:\s*"', text)
+        if not m:
+            return None
+        positions.append((s, m.start(), m.end()))
+    # 별자리 순서가 뒤바뀌어 있으면 포기
+    if [p[1] for p in positions] != sorted(p[1] for p in positions):
+        return None
+
+    result = {}
+    last_brace = text.rfind("}")
+    for i, (s, start, value_start) in enumerate(positions):
+        end = positions[i + 1][1] if i + 1 < len(positions) else (last_brace if last_brace > value_start else len(text))
+        chunk = text[value_start:end].strip()
+        chunk = re.sub(r'"\s*,?\s*$', '', chunk)      # 끝의 닫는 따옴표와 쉼표 제거
+        chunk = chunk.replace('\\"', '"').replace('\\n', ' ').replace('\n', ' ')
+        result[s] = re.sub(r'\s+', ' ', chunk).strip()
+    return result
 
 
 def extract_json(text):
-    """모델이 앞뒤에 설명이나 코드블록을 붙여도 JSON 부분만 뽑아낸다."""
+    """모델이 앞뒤에 설명이나 코드블록을 붙여도, 따옴표가 깨져도 최대한 읽어낸다."""
     text = text.strip()
     text = re.sub(r'^```(?:json)?\s*', '', text)
     text = re.sub(r'\s*```$', '', text).strip()
@@ -26,7 +49,14 @@ def extract_json(text):
     end = text.rfind("}")
     if start == -1 or end == -1:
         raise ValueError(f"No JSON object found in response: {text[:300]}")
-    return json.loads(text[start:end + 1])
+    try:
+        return json.loads(text[start:end + 1])
+    except json.JSONDecodeError as e:
+        print(f"Strict JSON parse failed ({e}); trying salvage parser...")
+        salvaged = salvage_json(text[start:end + 1])
+        if salvaged is None:
+            raise
+        return salvaged
 
 
 def generate_horoscopes(week_label):
@@ -41,9 +71,9 @@ Rules:
 - Each sign must feel distinct - vary the imagery, do not reuse the same opening or the same celestial body across signs
 - Keep it general enough to resonate widely
 - No doom or negativity - uplifting and empowering
-- Plain text only: no HTML, no angle brackets, no backslashes
+- Plain text only: do NOT use double quote characters, quotation marks, quoted phrases, HTML, angle brackets or backslashes inside any reading. Apostrophes are fine.
 
-Return ONLY a valid JSON object, no markdown, no code blocks, no commentary:
+Return ONLY a valid JSON object with exactly these 12 keys, no markdown, no code blocks, no commentary:
 {{"Aries":"...","Taurus":"...","Gemini":"...","Cancer":"...","Leo":"...","Virgo":"...","Libra":"...","Scorpio":"...","Sagittarius":"...","Capricorn":"...","Aquarius":"...","Pisces":"..."}}"""
 
     headers = {
@@ -53,14 +83,20 @@ Return ONLY a valid JSON object, no markdown, no code blocks, no commentary:
     payload = {
         "model": MODEL,
         "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.9,
+        "temperature": 0.8,
         "max_tokens": 8000,
-        "reasoning_effort": "low"
+        "reasoning_effort": "low",
+        "response_format": {"type": "json_object"}
     }
 
     last_error = None
     for attempt in range(4):
         print(f"Attempt {attempt+1}/4 (model: {MODEL})...")
+
+        # JSON 모드가 거절되면(400) 다음 시도부터는 그 옵션 없이 요청
+        if attempt >= 1 and last_error and "response_format" in str(last_error):
+            payload.pop("response_format", None)
+
         try:
             res = requests.post(
                 "https://api.groq.com/openai/v1/chat/completions",
@@ -80,9 +116,11 @@ Return ONLY a valid JSON object, no markdown, no code blocks, no commentary:
             continue
 
         if res.status_code >= 400:
-            # 401(키 문제), 404(모델 없음) 등은 재시도해도 소용없으니 바로 종료
             print(f"HTTP {res.status_code} - response body:")
             print(res.text[:1500])
+            if res.status_code == 400 and "response_format" in res.text and "response_format" in payload:
+                last_error = f"response_format rejected: {res.text[:200]}"
+                continue
             res.raise_for_status()
 
         data = res.json()
@@ -100,6 +138,8 @@ Return ONLY a valid JSON object, no markdown, no code blocks, no commentary:
         except Exception as e:
             last_error = e
             print(f"JSON parse failed, retrying: {e}")
+            print("Raw response (first 600 chars):")
+            print(text[:600])
             time.sleep(5)
             continue
 
@@ -121,7 +161,7 @@ def inject(readings, week_label):
 
     page, n = re.subn(
         r'(id="weekBadge"[^>]*>)([^<]*)',
-        lambda m: m.group(1) + f"\u2726 {week_label} \u2726",
+        lambda m: m.group(1) + f"✦ {week_label} ✦",
         page
     )
     if n == 0:
@@ -129,11 +169,10 @@ def inject(readings, week_label):
 
     not_found = []
     for sign in SIGNS:
-        # html.escape: & < > " 를 안전하게 바꿔서 다음 주 정규식이 깨지지 않게 함
         safe = htmllib.escape(str(readings[sign]).strip(), quote=True)
         page, n = re.subn(
             rf'(<div class="hs-reading" data-sign="{sign}">)[^<]*(</div>)',
-            lambda m, s=safe: m.group(1) + s + m.group(2),  # lambda라서 \ 문자도 안전
+            lambda m, s=safe: m.group(1) + s + m.group(2),
             page
         )
         if n == 0:
@@ -144,7 +183,7 @@ def inject(readings, week_label):
 
     with open("index.html", "w", encoding="utf-8") as f:
         f.write(page)
-    print(f"\u2726 Updated horoscope for {week_label}")
+    print(f"✦ Updated horoscope for {week_label}")
 
 
 if __name__ == "__main__":
